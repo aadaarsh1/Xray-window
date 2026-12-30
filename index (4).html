@@ -1,0 +1,1301 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- The page may only connect to the hosts it downloads the library and models from. -->
+  <meta http-equiv="Content-Security-Policy"
+        content="connect-src 'self' blob: data: https://cdn.jsdelivr.net https://storage.googleapis.com https://huggingface.co https://*.huggingface.co https://*.hf.co">
+  <title>X-ray window</title>
+  <link rel="icon" href="data:,">
+  <style>
+* { box-sizing: border-box; margin: 0; }
+
+html, body { height: 100%; overflow: hidden; background: #07060c; color: #ece8ff; }
+body { font: 15px/1.5 system-ui, sans-serif; }
+[hidden] { display: none !important; }
+
+#stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+/* Kept in the page (not display:none) so Chrome keeps decoding frames. */
+#cam { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+
+#info {
+  position: fixed; top: 12px; left: 12px; padding: 10px 14px;
+  background: rgba(10, 8, 18, 0.72); border: 1px solid rgba(214, 200, 255, 0.25); border-radius: 8px;
+  font: 12px/1.6 ui-monospace, Menlo, Consolas, monospace; pointer-events: none;
+}
+
+#hint {
+  position: fixed; top: 20px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 60vw;
+  padding: 10px 18px; border-radius: 12px; background: rgba(10, 8, 18, 0.72);
+  text-align: center; pointer-events: none;
+}
+#hint small { display: block; color: #b7afd6; }
+#stage { touch-action: none; user-select: none; }
+
+#status {
+  position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; padding: 24px; text-align: center; background: #07060c;
+}
+#status h1 { font-size: 20px; font-weight: 600; }
+#status p { max-width: 46ch; color: #b7afd6; }
+#status button {
+  padding: 10px 22px; border: 1px solid #d6c8ff; border-radius: 99px;
+  background: transparent; color: inherit; font: inherit; cursor: pointer;
+}
+.spinner {
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 3px solid rgba(214, 200, 255, 0.2); border-top-color: #d6c8ff;
+  animation: spin 0.9s linear infinite;
+}
+.error .spinner { display: none; }
+.error h1 { color: #ffb4b4; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+#toasts {
+  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+  display: flex; flex-direction: column; gap: 8px; align-items: center; width: min(90vw, 520px);
+}
+.toast { padding: 9px 16px; border-radius: 10px; background: rgba(20, 16, 34, 0.92); text-align: center; }
+</style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+  <video id="cam" playsinline muted></video>
+  <pre id="info" hidden></pre>
+  <div id="hint" hidden>Pinch and hold, then drag a window over your face or hand
+    <small>Mouse: drag to draw. Hold a fist for 1 second, or press C, to clear.</small>
+  </div>
+
+  <div id="status">
+    <div class="spinner"></div>
+    <h1 id="status-title">Starting…</h1>
+    <p id="status-detail"></p>
+    <button id="status-retry" hidden>Try again</button>
+  </div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    // Runs even when the modules cannot, so the screen never just hangs.
+    addEventListener('load', function () {
+      if (window.appStarted) return;
+      var file = location.protocol === 'file:';
+      document.getElementById('status').className = 'error';
+      document.getElementById('status-title').textContent =
+        file ? 'Start the local server first' : 'The app did not load';
+      document.getElementById('status-detail').textContent = file
+        ? 'In this folder run "python3 serve.py", then open http://localhost:8000'
+        : 'Open Chrome\'s console (View > Developer) to see why, then reload.';
+    });
+  </script>
+  <script type="module">
+// x/xray-window-stage2/js/config.js
+var MEDIAPIPE_VERSION = "0.10.35";
+var CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}`;
+var VISION = { bundle: `${CDN}/vision_bundle.mjs`, wasm: `${CDN}/wasm` };
+var GOOGLE = "https://storage.googleapis.com/mediapipe-models";
+var MODELS = {
+  face: {
+    label: "face model",
+    urls: [`${GOOGLE}/face_landmarker/face_landmarker/float16/1/face_landmarker.task`]
+  },
+  hands: {
+    label: "hand model",
+    urls: [`${GOOGLE}/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`]
+  },
+  segment: {
+    label: "outline model",
+    // Landscape selfie model (faster on a 16:9 webcam). The second URL is a backup.
+    urls: [
+      `${GOOGLE}/image_segmenter/selfie_segmenter_landscape/float16/latest/selfie_segmenter_landscape.tflite`,
+      "https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Selfie-Landscape/resolve/main/selfie_segmenter_landscape.tflite"
+    ]
+  }
+};
+var CAMERA = { width: 1280, height: 720, frameRate: 30 };
+var SMOOTHING = {
+  face: { minCutoff: 1, beta: 0.02 },
+  hand: { minCutoff: 1.5, beta: 0.03 },
+  handWorld: { minCutoff: 1.5, beta: 20 },
+  // world landmarks are in metres
+  headTranslation: { minCutoff: 1, beta: 0.08 },
+  // centimetres
+  headRotation: { minCutoff: 1, beta: 1.5 },
+  // radians per second
+  jaw: { minCutoff: 2, beta: 1 }
+};
+var SWAP_HANDEDNESS = false;
+var MAX_PIXEL_RATIO = 1.5;
+var GESTURES = {
+  pinchOn: 0.32,
+  // below this a pinch starts
+  pinchFollow: 0.42,
+  // below this the window follows your fingers
+  pinchOff: 0.52,
+  // above this the pinch ends
+  releaseMs: 80,
+  drawHoldMs: 300,
+  // hold this long on empty space to start a window
+  fistReach: 1.2,
+  // how tightly fingers must curl to count as a fist
+  fistHoldMs: 1e3,
+  lostMs: 300
+  // let go if the hand is out of sight this long
+};
+var WINDOWS = { minSize: 70, cornerRadius: 36, max: 12 };
+
+// x/xray-window-stage2/js/camera.js
+var CameraError = class extends Error {
+  constructor(title, message) {
+    super(message);
+    this.title = title;
+  }
+};
+function explain(error) {
+  switch (error.name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return new CameraError(
+        "Camera access is blocked",
+        "Click the camera or settings icon in Chrome's address bar, allow the camera, then try again. Also check that your computer's privacy settings let Chrome use the camera."
+      );
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return new CameraError("No camera found", "Connect or enable a webcam, then try again.");
+    case "NotReadableError":
+    case "AbortError":
+      return new CameraError(
+        "The camera is busy",
+        "Close other apps or tabs that are using it (Zoom, Teams, FaceTime), then try again."
+      );
+    default:
+      return new CameraError("The camera did not start", `${error.name}: ${error.message}`);
+  }
+}
+async function startCamera(video2, onLost) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new CameraError(
+      "The camera is not available here",
+      "Open the app at http://localhost:8000 (or over https), not from a network address."
+    );
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        width: { ideal: CAMERA.width },
+        height: { ideal: CAMERA.height },
+        frameRate: { ideal: CAMERA.frameRate },
+        facingMode: "user"
+      }
+    });
+    video2.srcObject = stream;
+    await video2.play();
+  } catch (error) {
+    throw explain(error);
+  }
+  stream.getVideoTracks()[0].addEventListener("ended", onLost);
+}
+
+// x/xray-window-stage2/js/tracking/smoothing.js
+var RESET_AFTER_MS = 500;
+var alphaFor = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+var OneEuro = class {
+  constructor({ minCutoff = 1, beta = 0, dCutoff = 1 } = {}) {
+    this.minCutoff = minCutoff;
+    this.beta = beta;
+    this.dCutoff = dCutoff;
+    this.reset();
+  }
+  reset() {
+    this.x = null;
+    this.dx = null;
+    this.t = 0;
+  }
+  /** Filters an array of numbers. Returns an internal array: copy it to keep it. */
+  filter(values, tMs) {
+    const n = values.length;
+    if (!this.x || this.x.length !== n || tMs - this.t > RESET_AFTER_MS) {
+      this.x = Float64Array.from(values);
+      this.dx = new Float64Array(n);
+      this.t = tMs;
+      return this.x;
+    }
+    const dt = Math.max((tMs - this.t) / 1e3, 1e-3);
+    this.t = tMs;
+    const aD = alphaFor(this.dCutoff, dt);
+    for (let i = 0; i < n; i++) {
+      this.dx[i] += aD * ((values[i] - this.x[i]) / dt - this.dx[i]);
+      const cutoff = this.minCutoff + this.beta * Math.abs(this.dx[i]);
+      this.x[i] += alphaFor(cutoff, dt) * (values[i] - this.x[i]);
+    }
+    return this.x;
+  }
+};
+
+// x/xray-window-stage2/js/tracking/pose.js
+var DEG = 180 / Math.PI;
+function poseFromMatrix(d) {
+  const sx = Math.hypot(d[0], d[1], d[2]) || 1;
+  const sy = Math.hypot(d[4], d[5], d[6]) || 1;
+  const sz = Math.hypot(d[8], d[9], d[10]) || 1;
+  const m00 = d[0] / sx, m10 = d[1] / sx, m20 = d[2] / sx;
+  const m01 = d[4] / sy, m11 = d[5] / sy, m21 = d[6] / sy;
+  const m02 = d[8] / sz, m12 = d[9] / sz, m22 = d[10] / sz;
+  let x, y, z, w;
+  const trace = m00 + m11 + m22;
+  if (trace > 0) {
+    const s = 0.5 / Math.sqrt(trace + 1);
+    w = 0.25 / s;
+    x = (m21 - m12) * s;
+    y = (m02 - m20) * s;
+    z = (m10 - m01) * s;
+  } else if (m00 > m11 && m00 > m22) {
+    const s = 2 * Math.sqrt(1 + m00 - m11 - m22);
+    w = (m21 - m12) / s;
+    x = 0.25 * s;
+    y = (m01 + m10) / s;
+    z = (m02 + m20) / s;
+  } else if (m11 > m22) {
+    const s = 2 * Math.sqrt(1 + m11 - m00 - m22);
+    w = (m02 - m20) / s;
+    x = (m01 + m10) / s;
+    y = 0.25 * s;
+    z = (m12 + m21) / s;
+  } else {
+    const s = 2 * Math.sqrt(1 + m22 - m00 - m11);
+    w = (m10 - m01) / s;
+    x = (m02 + m20) / s;
+    y = (m12 + m21) / s;
+    z = 0.25 * s;
+  }
+  return { q: [x, y, z, w], t: [d[12], d[13], d[14]] };
+}
+function anglesFromQuat([x, y, z, w]) {
+  const m02 = 2 * (x * z + w * y);
+  const m22 = 1 - 2 * (x * x + y * y);
+  const m12 = 2 * (y * z - w * x);
+  const m10 = 2 * (x * y + w * z);
+  const m11 = 1 - 2 * (x * x + z * z);
+  return {
+    yaw: -Math.atan2(m02, m22) * DEG,
+    pitch: Math.asin(Math.max(-1, Math.min(1, m12))) * DEG,
+    roll: Math.atan2(m10, m11) * DEG
+  };
+}
+function slerp(a, b, t) {
+  let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  const sign = dot < 0 ? -1 : 1;
+  dot = Math.min(1, Math.abs(dot));
+  let wa = 1 - t, wb = t;
+  if (dot < 0.9995) {
+    const theta = Math.acos(dot);
+    wa = Math.sin((1 - t) * theta) / Math.sin(theta);
+    wb = Math.sin(t * theta) / Math.sin(theta);
+  }
+  const out = a.map((v, i) => v * wa + b[i] * sign * wb);
+  const len = Math.hypot(...out);
+  return out.map((v) => v / len);
+}
+var QuatFilter = class {
+  constructor({ minCutoff, beta }) {
+    this.minCutoff = minCutoff;
+    this.beta = beta;
+    this.reset();
+  }
+  reset() {
+    this.q = null;
+    this.speed = 0;
+    this.t = 0;
+  }
+  filter(q, tMs) {
+    if (!this.q || tMs - this.t > 500) {
+      this.q = q.slice();
+      this.speed = 0;
+      this.t = tMs;
+      return this.q;
+    }
+    const dt = Math.max((tMs - this.t) / 1e3, 1e-3);
+    this.t = tMs;
+    const dot = Math.min(1, Math.abs(q.reduce((s, v, i) => s + v * this.q[i], 0)));
+    this.speed += alphaFor(1, dt) * (2 * Math.acos(dot) / dt - this.speed);
+    this.q = slerp(this.q, q, alphaFor(this.minCutoff + this.beta * this.speed, dt));
+    return this.q;
+  }
+};
+
+// x/xray-window-stage2/js/tracking/face.js
+var FaceTrack = class {
+  constructor() {
+    this.points = new OneEuro(SMOOTHING.face);
+    this.translation = new OneEuro(SMOOTHING.headTranslation);
+    this.rotation = new QuatFilter(SMOOTHING.headRotation);
+    this.jaw = new OneEuro(SMOOTHING.jaw);
+  }
+  reset() {
+    this.points.reset();
+    this.translation.reset();
+    this.rotation.reset();
+    this.jaw.reset();
+  }
+  /**
+   * @returns {null | {points, jaw, blendshapes, pose}}
+   * points are in video pixels (z uses the same scale as x).
+   */
+  update(result, width, height, t, smooth) {
+    const landmarks = result.faceLandmarks?.[0];
+    if (!landmarks) return null;
+    const flat = new Float64Array(landmarks.length * 3);
+    landmarks.forEach((p, i) => {
+      flat[i * 3] = p.x * width;
+      flat[i * 3 + 1] = p.y * height;
+      flat[i * 3 + 2] = p.z * width;
+    });
+    const out = smooth ? this.points.filter(flat, t) : flat;
+    const points = landmarks.map((_, i) => ({ x: out[i * 3], y: out[i * 3 + 1], z: out[i * 3 + 2] }));
+    const blendshapes = {};
+    for (const c of result.faceBlendshapes?.[0]?.categories ?? []) {
+      blendshapes[c.categoryName] = c.score;
+    }
+    const rawJaw = blendshapes.jawOpen ?? 0;
+    const jaw = smooth ? this.jaw.filter([rawJaw], t)[0] : rawJaw;
+    let pose = null;
+    const matrix = result.facialTransformationMatrixes?.[0]?.data;
+    if (matrix) {
+      let { q, t: position } = poseFromMatrix(matrix);
+      if (smooth) {
+        q = this.rotation.filter(q, t);
+        position = Array.from(this.translation.filter(position, t));
+      }
+      pose = { quaternion: q, position, ...anglesFromQuat(q) };
+    }
+    return { points, jaw, blendshapes, pose };
+  }
+};
+
+// x/xray-window-stage2/js/tracking/hands.js
+var FORGET_AFTER_MS = 250;
+var HandTracks = class {
+  constructor() {
+    this.tracks = [];
+    this.nextId = 1;
+  }
+  reset() {
+    this.tracks = [];
+  }
+  /**
+   * @returns {Array<{id, side:'L'|'R', points, world}>}
+   * points are in video pixels; world is in metres around the hand centre.
+   */
+  update(result, width, height, t, smooth) {
+    this.tracks = this.tracks.filter((track) => t - track.seen <= FORGET_AFTER_MS);
+    const detections = (result.landmarks ?? []).map((landmarks, i) => ({
+      landmarks,
+      world: result.worldLandmarks?.[i] ?? [],
+      category: (result.handedness ?? result.handednesses)?.[i]?.[0],
+      wrist: { x: landmarks[0].x * width, y: landmarks[0].y * height },
+      track: null
+    }));
+    const pairs = [];
+    for (const d of detections) {
+      for (const track of this.tracks) {
+        const dist2 = Math.hypot(d.wrist.x - track.wrist.x, d.wrist.y - track.wrist.y);
+        if (dist2 < width * 0.25) pairs.push({ d, track, dist: dist2 });
+      }
+    }
+    pairs.sort((a, b) => a.dist - b.dist);
+    const taken = /* @__PURE__ */ new Set();
+    for (const { d, track } of pairs) {
+      if (d.track || taken.has(track)) continue;
+      d.track = track;
+      taken.add(track);
+    }
+    return detections.map((d) => {
+      if (!d.track) {
+        d.track = {
+          id: this.nextId++,
+          filter: new OneEuro(SMOOTHING.hand),
+          worldFilter: new OneEuro(SMOOTHING.handWorld),
+          rightScore: null
+        };
+        this.tracks.push(d.track);
+      }
+      return this.#apply(d, width, height, t, smooth);
+    });
+  }
+  #apply({ track, landmarks, world, category, wrist }, width, height, t, smooth) {
+    track.seen = t;
+    track.wrist = wrist;
+    let right = 0.5;
+    if (category) {
+      const isRight = category.categoryName === "Right";
+      right = isRight !== SWAP_HANDEDNESS ? category.score : 1 - category.score;
+    }
+    track.rightScore = track.rightScore === null ? right : track.rightScore * 0.85 + right * 0.15;
+    const points = this.#smooth(track.filter, landmarks, [width, height, width], t, smooth);
+    const metres = this.#smooth(track.worldFilter, world, [1, 1, 1], t, smooth);
+    return { id: track.id, side: track.rightScore >= 0.5 ? "R" : "L", points, world: metres };
+  }
+  #smooth(filter, landmarks, [kx, ky, kz], t, smooth) {
+    const flat = new Float64Array(landmarks.length * 3);
+    landmarks.forEach((p, i) => flat.set([p.x * kx, p.y * ky, p.z * kz], i * 3));
+    const out = smooth ? filter.filter(flat, t) : flat;
+    return landmarks.map((_, i) => ({ x: out[i * 3], y: out[i * 3 + 1], z: out[i * 3 + 2] }));
+  }
+};
+
+// x/xray-window-stage2/js/tracking/mask.js
+var PersonMask = class {
+  constructor() {
+    this.canvas = document.createElement("canvas");
+    this.ctx = this.canvas.getContext("2d");
+    this.values = null;
+    this.image = null;
+  }
+  reset() {
+    this.values = null;
+  }
+  update(result, smooth) {
+    const masks = result.confidenceMasks;
+    if (!masks?.length) return null;
+    const mask = masks[masks.length - 1];
+    const { width, height } = mask;
+    const data = mask.getAsFloat32Array();
+    if (!this.values || this.values.length !== data.length) {
+      this.values = Float32Array.from(data);
+      this.canvas.width = width;
+      this.canvas.height = height;
+      this.image = this.ctx.createImageData(width, height);
+      this.image.data.fill(255);
+    } else {
+      for (let i = 0; i < data.length; i++) {
+        const diff = data[i] - this.values[i];
+        this.values[i] += diff * (!smooth || Math.abs(diff) > 0.4 ? 1 : 0.5);
+      }
+    }
+    const pixels = this.image.data;
+    for (let i = 0; i < this.values.length; i++) pixels[i * 4 + 3] = this.values[i] * 255;
+    this.ctx.putImageData(this.image, 0, 0);
+    return { canvas: this.canvas, values: this.values, width, height };
+  }
+};
+
+// x/xray-window-stage2/js/tracking/tracker.js
+var KINDS = ["face", "hands", "segment"];
+var Tracker = class {
+  constructor({ onProgress, onNotice }) {
+    this.onProgress = onProgress;
+    this.onNotice = onNotice;
+    this.needs = { face: false, hands: false, segment: false };
+    this.tasks = {};
+    this.pending = {};
+    this.queue = Promise.resolve();
+    this.smooth = true;
+    this.lastTimestamp = 0;
+    this.face = new FaceTrack();
+    this.hands = new HandTracks();
+    this.mask = new PersonMask();
+    this.state = { face: null, hands: [], mask: null };
+  }
+  async init() {
+    try {
+      this.vision = await import(VISION.bundle);
+      this.fileset = await this.vision.FilesetResolver.forVisionTasks(VISION.wasm);
+    } catch (error) {
+      throw new Error(
+        `Could not load MediaPipe from cdn.jsdelivr.net (${error.message}). Check your internet connection and any ad or script blocker, then try again.`
+      );
+    }
+  }
+  /** Turns models on or off. Resolves when the newly needed ones are ready. */
+  setNeeds(needs) {
+    Object.assign(this.needs, needs);
+    for (const kind of KINDS) {
+      if (!this.needs[kind]) this.#clear(kind);
+    }
+    return Promise.all(KINDS.filter((k) => this.needs[k]).map((k) => this.#ensure(k)));
+  }
+  delegateOf(kind) {
+    return this.tasks[kind]?.delegate ?? null;
+  }
+  #ensure(kind) {
+    if (this.tasks[kind]) return Promise.resolve();
+    if (!this.pending[kind]) {
+      const load = this.queue.then(() => this.#load(kind));
+      this.queue = load.catch(() => {
+      });
+      this.pending[kind] = load.finally(() => delete this.pending[kind]);
+    }
+    return this.pending[kind];
+  }
+  async #load(kind, delegates = ["GPU", "CPU"]) {
+    const spec = MODELS[kind];
+    this.modelBytes ??= {};
+    this.modelBytes[kind] ??= await this.#download(spec);
+    this.onProgress(`Starting the ${spec.label}…`);
+    let lastError;
+    for (const delegate of delegates) {
+      try {
+        const task = await this.#create(kind, {
+          modelAssetBuffer: this.modelBytes[kind],
+          delegate
+        });
+        this.tasks[kind] = { task, delegate };
+        if (delegate === "CPU") this.onNotice(`GPU unavailable for the ${spec.label}; using the CPU (slower).`);
+        return;
+      } catch (error) {
+        lastError = error;
+        console.warn(`${spec.label} failed on ${delegate}`, error);
+      }
+    }
+    throw new Error(`Could not start the ${spec.label}: ${lastError.message}`);
+  }
+  #create(kind, baseOptions) {
+    const { FaceLandmarker, HandLandmarker, ImageSegmenter } = this.vision;
+    const common = { baseOptions, runningMode: "VIDEO" };
+    if (kind === "face") {
+      return FaceLandmarker.createFromOptions(this.fileset, {
+        ...common,
+        numFaces: 1,
+        outputFaceBlendshapes: true,
+        outputFacialTransformationMatrixes: true
+      });
+    }
+    if (kind === "hands") {
+      return HandLandmarker.createFromOptions(this.fileset, { ...common, numHands: 2 });
+    }
+    return ImageSegmenter.createFromOptions(this.fileset, {
+      ...common,
+      outputConfidenceMasks: true,
+      outputCategoryMask: false
+    });
+  }
+  async #download(spec) {
+    let lastError;
+    for (const url of spec.urls) {
+      try {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const reader = response.body.getReader();
+        const chunks = [];
+        let size = 0;
+        for (; ; ) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          size += value.length;
+          this.onProgress(`Downloading the ${spec.label}… ${(size / 1e6).toFixed(1)} MB`);
+        }
+        return new Uint8Array(await new Blob(chunks).arrayBuffer());
+      } catch (error) {
+        lastError = error;
+        console.warn(`Download failed: ${url}`, error);
+      }
+    }
+    throw new Error(
+      `Could not download the ${spec.label} (${lastError.message}). Check your internet connection, then try again.`
+    );
+  }
+  detect(video2, now) {
+    const t = Math.max(now, this.lastTimestamp + 1);
+    this.lastTimestamp = t;
+    const { videoWidth: width, videoHeight: height } = video2;
+    this.#run("face", (task) => {
+      this.state.face = this.face.update(task.detectForVideo(video2, t), width, height, t, this.smooth);
+    });
+    this.#run("hands", (task) => {
+      this.state.hands = this.hands.update(task.detectForVideo(video2, t), width, height, t, this.smooth);
+    });
+    this.#run("segment", (task) => {
+      task.segmentForVideo(video2, t, (result) => {
+        this.state.mask = this.mask.update(result, this.smooth);
+      });
+    });
+    return this.state;
+  }
+  #run(kind, fn) {
+    const entry = this.tasks[kind];
+    if (!this.needs[kind] || !entry) return;
+    try {
+      fn(entry.task);
+    } catch (error) {
+      console.error(`${kind} tracking failed`, error);
+      this.#recover(kind, entry, error);
+    }
+  }
+  // Some GPUs load a model but fail on the first frame: retry once on the CPU.
+  #recover(kind, entry, error) {
+    delete this.tasks[kind];
+    this.#clear(kind);
+    try {
+      entry.task.close();
+    } catch {
+    }
+    const giveUp = (reason) => {
+      this.needs[kind] = false;
+      this.onNotice(`The ${MODELS[kind].label} stopped: ${reason.message}. Reload to try again.`);
+    };
+    if (entry.delegate !== "GPU") return giveUp(error);
+    const load = this.queue.then(() => this.#load(kind, ["CPU"]));
+    this.queue = load.catch(() => {
+    });
+    this.pending[kind] = load.catch(giveUp).finally(() => delete this.pending[kind]);
+  }
+  #clear(kind) {
+    if (kind === "face") {
+      this.state.face = null;
+      this.face.reset();
+    }
+    if (kind === "hands") {
+      this.state.hands = [];
+      this.hands.reset();
+    }
+    if (kind === "segment") {
+      this.state.mask = null;
+      this.mask.reset();
+    }
+  }
+};
+
+// x/xray-window-stage2/js/view.js
+var View = class {
+  constructor(canvas2) {
+    this.canvas = canvas2;
+    this.ctx = canvas2.getContext("2d", { alpha: false });
+    this.videoWidth = 1280;
+    this.videoHeight = 720;
+    addEventListener("resize", () => this.resize());
+    this.resize();
+  }
+  resize() {
+    const ratio = Math.min(devicePixelRatio || 1, MAX_PIXEL_RATIO);
+    this.width = innerWidth;
+    this.height = innerHeight;
+    this.canvas.width = Math.round(this.width * ratio);
+    this.canvas.height = Math.round(this.height * ratio);
+    this.ratio = ratio;
+    this.#layout();
+  }
+  setVideoSize(width, height) {
+    if (width === this.videoWidth && height === this.videoHeight) return;
+    this.videoWidth = width;
+    this.videoHeight = height;
+    this.#layout();
+  }
+  #layout() {
+    this.scale = Math.max(this.width / this.videoWidth, this.height / this.videoHeight);
+    const w = this.videoWidth * this.scale;
+    const h = this.videoHeight * this.scale;
+    this.rect = { x: (this.width - w) / 2, y: (this.height - h) / 2, w, h };
+  }
+  /** Video pixel coordinates -> mirrored screen coordinates (CSS pixels). */
+  toScreen(p) {
+    return {
+      x: this.rect.x + this.rect.w - p.x * this.scale,
+      y: this.rect.y + p.y * this.scale
+    };
+  }
+  begin() {
+    this.ctx.setTransform(this.ratio, 0, 0, this.ratio, 0, 0);
+  }
+  /** Draws the video, or any image covering the same area (such as the mask). */
+  drawMirrored(image) {
+    const { ctx, rect: rect2 } = this;
+    ctx.save();
+    ctx.translate(rect2.x + rect2.w, rect2.y);
+    ctx.scale(-1, 1);
+    ctx.drawImage(image, 0, 0, rect2.w, rect2.h);
+    ctx.restore();
+  }
+};
+
+// x/xray-window-stage2/js/ui/status.js
+var $ = (id) => document.getElementById(id);
+var status = {
+  loading(title, detail = "") {
+    this.show(title, detail, false);
+  },
+  error(title, detail) {
+    this.show(title, detail, true);
+  },
+  show(title, detail, isError) {
+    $("status").hidden = false;
+    $("status").classList.toggle("error", isError);
+    $("status-title").textContent = title;
+    $("status-detail").textContent = detail;
+    $("status-retry").hidden = !isError;
+  },
+  detail(text) {
+    $("status-detail").textContent = text;
+  },
+  hide() {
+    $("status").hidden = true;
+  },
+  notice(text) {
+    const note = document.createElement("div");
+    note.className = "toast";
+    note.textContent = text;
+    $("toasts").append(note);
+    setTimeout(() => note.remove(), 6e3);
+  }
+};
+$("status-retry").addEventListener("click", () => location.reload());
+
+// x/xray-window-stage2/js/debug-overlay.js
+var HAND_BONES = [
+  [0, 1],
+  [1, 2],
+  [2, 3],
+  [3, 4],
+  [0, 5],
+  [5, 6],
+  [6, 7],
+  [7, 8],
+  [5, 9],
+  [9, 10],
+  [10, 11],
+  [11, 12],
+  [9, 13],
+  [13, 14],
+  [14, 15],
+  [15, 16],
+  [13, 17],
+  [0, 17],
+  [17, 18],
+  [18, 19],
+  [19, 20]
+];
+var FACE_LINES = ["FACE_OVAL", "LEFT_EYE", "RIGHT_EYE", "LEFT_EYEBROW", "RIGHT_EYEBROW", "LIPS"];
+var edge = document.createElement("canvas");
+var edgeCtx = edge.getContext("2d");
+function drawOutline(view2, mask) {
+  const { width, height, values } = mask;
+  if (edge.width !== width || edge.height !== height) {
+    edge.width = width;
+    edge.height = height;
+  }
+  const image = edgeCtx.createImageData(width, height);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      if (values[i] < 0.5) continue;
+      const isEdge = values[i - 1] < 0.5 || values[i + 1] < 0.5 || values[i - width] < 0.5 || values[i + width] < 0.5;
+      image.data.set(isEdge ? [255, 196, 80, 255] : [255, 196, 80, 40], i * 4);
+    }
+  }
+  edgeCtx.putImageData(image, 0, 0);
+  view2.drawMirrored(edge);
+}
+function drawLines(view2, points, pairs) {
+  const { ctx } = view2;
+  ctx.beginPath();
+  for (const [a, b] of pairs) {
+    const p = view2.toScreen(points[a]);
+    const q = view2.toScreen(points[b]);
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(q.x, q.y);
+  }
+  ctx.stroke();
+}
+function drawDots(view2, points, size) {
+  for (const point of points) {
+    const p = view2.toScreen(point);
+    view2.ctx.fillRect(p.x - size / 2, p.y - size / 2, size, size);
+  }
+}
+function drawDebug(view2, state, vision) {
+  const { ctx } = view2;
+  ctx.save();
+  if (state.mask) drawOutline(view2, state.mask);
+  if (state.face) {
+    ctx.fillStyle = "rgba(214, 200, 255, 0.85)";
+    drawDots(view2, state.face.points, 1.6);
+    ctx.strokeStyle = "#d6c8ff";
+    ctx.lineWidth = 1.2;
+    for (const name of FACE_LINES) {
+      const set = vision?.FaceLandmarker?.[`FACE_LANDMARKS_${name}`];
+      if (set) drawLines(view2, state.face.points, set.map((c) => [c.start, c.end]));
+    }
+  }
+  ctx.lineWidth = 2;
+  ctx.font = "600 16px ui-monospace, Menlo, Consolas, monospace";
+  for (const hand of state.hands) {
+    ctx.strokeStyle = "#7ef0c4";
+    ctx.fillStyle = "#ffffff";
+    drawLines(view2, hand.points, HAND_BONES);
+    drawDots(view2, hand.points, 6);
+    const wrist = view2.toScreen(hand.points[0]);
+    ctx.fillText(hand.side, wrist.x - 5, wrist.y + 26);
+  }
+  ctx.restore();
+}
+
+// x/xray-window-stage2/js/input/gestures.js
+var dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+function readHand(hand) {
+  const p = hand.world?.length ? hand.world : hand.points;
+  const palm = dist(p[0], p[9]) || 1;
+  const reach = (tip) => dist(p[tip], p[0]) / palm;
+  const fist = [8, 12, 16, 20].every((tip) => reach(tip) < GESTURES.fistReach) && dist(p[4], p[9]) / palm < 1;
+  return {
+    pinch: dist(p[4], p[8]) / palm,
+    fist,
+    // In a fist the thumb also touches the index finger: require the index to stick out.
+    canPinch: !fist && reach(8) > 1.1
+  };
+}
+var HandGestures = class {
+  constructor() {
+    this.hands = /* @__PURE__ */ new Map();
+  }
+  /**
+   * @returns {{actions: Array, cursors: Array}}
+   * actions: {type: 'down'|'move'|'up', id, x, y} or {type: 'clear'}
+   */
+  update(hands, t, videoWidth) {
+    const actions = [];
+    const cursors2 = [];
+    for (const hand of hands) {
+      let s = this.hands.get(hand.id);
+      if (!s) {
+        s = { pinching: false, openSince: null, fistSince: null, fistSeen: 0, fired: false, x: 0, y: 0 };
+        this.hands.set(hand.id, s);
+      }
+      s.seen = t;
+      const id = `hand-${hand.id}`;
+      const { pinch, fist, canPinch } = readHand(hand);
+      const [thumb, index, palm] = [hand.points[4], hand.points[8], hand.points[9]];
+      const x = videoWidth - (thumb.x + index.x) / 2;
+      const y = (thumb.y + index.y) / 2;
+      if (!s.pinching) {
+        s.x = x;
+        s.y = y;
+        if (canPinch && pinch < GESTURES.pinchOn) {
+          s.pinching = true;
+          s.openSince = null;
+          actions.push({ type: "down", id, x, y });
+        }
+      } else if (fist || pinch > GESTURES.pinchOff) {
+        s.openSince ??= t;
+        if (t - s.openSince >= GESTURES.releaseMs) {
+          s.pinching = false;
+          actions.push({ type: "up", id, x: s.x, y: s.y });
+        }
+      } else {
+        s.openSince = null;
+        if (pinch < GESTURES.pinchFollow) {
+          s.x = x;
+          s.y = y;
+          actions.push({ type: "move", id, x, y });
+        }
+      }
+      if (fist) {
+        s.fistSince ??= t;
+        s.fistSeen = t;
+        if (!s.fired && t - s.fistSince >= GESTURES.fistHoldMs) {
+          s.fired = true;
+          actions.push({ type: "clear" });
+        }
+      } else if (t - s.fistSeen > 150) {
+        s.fistSince = null;
+        s.fired = false;
+      }
+      cursors2.push({
+        id,
+        x: s.x,
+        y: s.y,
+        pinch,
+        pinching: s.pinching,
+        palm: { x: videoWidth - palm.x, y: palm.y },
+        fist: s.fistSince === null || s.fired ? 0 : Math.min(1, (t - s.fistSince) / GESTURES.fistHoldMs)
+      });
+    }
+    for (const [key, s] of this.hands) {
+      if (t - s.seen <= GESTURES.lostMs) continue;
+      if (s.pinching) actions.push({ type: "up", id: `hand-${key}`, x: s.x, y: s.y });
+      this.hands.delete(key);
+    }
+    return { actions, cursors: cursors2 };
+  }
+};
+
+// x/xray-window-stage2/js/input/mouse.js
+function connectMouse(canvas2, view2, manager) {
+  const stage = (e) => [(e.clientX - view2.rect.x) / view2.scale, (e.clientY - view2.rect.y) / view2.scale];
+  const cursorFor = (x, y) => {
+    const hit = manager.hitTest(x, y);
+    if (!hit) return "crosshair";
+    if (!hit.corner) return "move";
+    return hit.corner.cx === hit.corner.cy ? "nwse-resize" : "nesw-resize";
+  };
+  canvas2.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    canvas2.setPointerCapture(e.pointerId);
+    manager.down("mouse", ...stage(e), performance.now(), 0);
+  });
+  canvas2.addEventListener("pointermove", (e) => {
+    const [x, y] = stage(e);
+    if (manager.drags.has("mouse")) manager.move("mouse", x, y);
+    else canvas2.style.cursor = cursorFor(x, y);
+  });
+  for (const type of ["pointerup", "pointercancel"]) {
+    canvas2.addEventListener(type, () => manager.up("mouse", performance.now()));
+  }
+}
+
+// x/xray-window-stage2/js/windows/manager.js
+var WindowManager = class {
+  constructor({ onLock = () => {
+  } } = {}) {
+    this.list = [];
+    this.drags = /* @__PURE__ */ new Map();
+    this.unit = 1;
+    this.bounds = { w: 1280, h: 720 };
+    this.nextId = 1;
+    this.onLock = onLock;
+  }
+  /** What is under this point: {window, corner} (corner is null inside), or null. */
+  hitTest(x, y) {
+    const r = WINDOWS.cornerRadius * this.unit;
+    for (let i = this.list.length - 1; i >= 0; i--) {
+      const win = this.list[i];
+      for (const [cx, cy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        if (Math.hypot(x - (win.x + cx * win.w), y - (win.y + cy * win.h)) <= r) {
+          return { window: win, corner: { cx, cy } };
+        }
+      }
+      if (x >= win.x && x <= win.x + win.w && y >= win.y && y <= win.y + win.h) {
+        return { window: win, corner: null };
+      }
+    }
+    return null;
+  }
+  down(id, x, y, t, holdMs = 0) {
+    this.drags.delete(id);
+    const hit = this.hitTest(x, y);
+    if (!hit) {
+      this.drags.set(id, { type: holdMs ? "arming" : "draw", ax: x, ay: y, x, y, start: t, holdMs });
+      return;
+    }
+    const win = hit.window;
+    if ([...this.drags.values()].some((d) => d.window === win)) return;
+    this.list.splice(this.list.indexOf(win), 1);
+    this.list.push(win);
+    if (hit.corner) {
+      const { cx, cy } = hit.corner;
+      this.drags.set(id, {
+        type: "resize",
+        window: win,
+        ax: win.x + (1 - cx) * win.w,
+        // the opposite corner stays put
+        ay: win.y + (1 - cy) * win.h,
+        sx: cx ? 1 : -1,
+        sy: cy ? 1 : -1,
+        dx: win.x + cx * win.w - x,
+        // grab offset, so the corner does not jump
+        dy: win.y + cy * win.h - y
+      });
+    } else {
+      this.drags.set(id, { type: "move", window: win, dx: win.x - x, dy: win.y - y });
+    }
+  }
+  move(id, x, y) {
+    const drag = this.drags.get(id);
+    if (!drag) return;
+    drag.x = x;
+    drag.y = y;
+    const win = drag.window;
+    if (drag.type === "move") {
+      win.x = clamp(x + drag.dx, -win.w / 2, this.bounds.w - win.w / 2);
+      win.y = clamp(y + drag.dy, -win.h / 2, this.bounds.h - win.h / 2);
+    } else if (drag.type === "resize") {
+      const min = WINDOWS.minSize * this.unit;
+      let w = x + drag.dx - drag.ax;
+      let h = y + drag.dy - drag.ay;
+      if (Math.abs(w) < min) w = (Math.sign(w) || drag.sx) * min;
+      if (Math.abs(h) < min) h = (Math.sign(h) || drag.sy) * min;
+      Object.assign(win, rect(drag.ax, drag.ay, drag.ax + w, drag.ay + h));
+    }
+  }
+  up(id, t) {
+    const drag = this.drags.get(id);
+    this.drags.delete(id);
+    if (drag?.type !== "draw") return;
+    const r = rect(drag.ax, drag.ay, drag.x, drag.y);
+    const min = WINDOWS.minSize * this.unit;
+    if (r.w < min || r.h < min) return;
+    const win = { id: this.nextId++, ...r, born: t };
+    this.list.push(win);
+    if (this.list.length > WINDOWS.max) this.list.shift();
+    this.onLock(win);
+  }
+  tick(t) {
+    for (const drag of this.drags.values()) {
+      if (drag.type === "arming" && t - drag.start >= drag.holdMs) drag.type = "draw";
+    }
+  }
+  clear() {
+    this.list = [];
+    this.drags.clear();
+  }
+  /** Windows still being drawn. */
+  drafts() {
+    return [...this.drags.values()].filter((d) => d.type === "draw").map((d) => rect(d.ax, d.ay, d.x, d.y));
+  }
+  /** 0..1 while a pinch is waiting to start a window, otherwise 0. */
+  holdProgress(id, t) {
+    const d = this.drags.get(id);
+    return d?.type === "arming" ? Math.min(1, (t - d.start) / d.holdMs) : 0;
+  }
+};
+var clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+function rect(x1, y1, x2, y2) {
+  return { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
+}
+
+// x/xray-window-stage2/js/windows/render.js
+var SNAP_MS = 220;
+var SCAN_FROM = 150;
+var SCAN_MS = 600;
+var easeOutBack = (p) => 1 + 2.7 * (p - 1) ** 3 + 1.7 * (p - 1) ** 2;
+function toScreen(view2, r) {
+  return {
+    x: view2.rect.x + r.x * view2.scale,
+    y: view2.rect.y + r.y * view2.scale,
+    w: r.w * view2.scale,
+    h: r.h * view2.scale
+  };
+}
+function opening(r, age) {
+  if (age >= SNAP_MS) return r;
+  const h = Math.max(2, r.h * easeOutBack(Math.max(0, age) / SNAP_MS));
+  return { x: r.x, y: r.y + (r.h - h) / 2, w: r.w, h };
+}
+function ticks(ctx, { x, y, w, h }) {
+  ctx.beginPath();
+  for (let d = 10; d < w; d += 10) {
+    const len = d % 50 === 0 ? 8 : 4;
+    ctx.moveTo(x + d, y);
+    ctx.lineTo(x + d, y + len);
+    ctx.moveTo(x + d, y + h);
+    ctx.lineTo(x + d, y + h - len);
+  }
+  for (let d = 10; d < h; d += 10) {
+    const len = d % 50 === 0 ? 8 : 4;
+    ctx.moveTo(x, y + d);
+    ctx.lineTo(x + len, y + d);
+    ctx.moveTo(x + w, y + d);
+    ctx.lineTo(x + w - len, y + d);
+  }
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.5)";
+  ctx.stroke();
+}
+function brackets(ctx, { x, y, w, h }) {
+  const len = Math.min(22, w / 3, h / 3);
+  ctx.beginPath();
+  for (const [px, py, sx, sy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]) {
+    ctx.moveTo(px + sx * len, py - sy * 3);
+    ctx.lineTo(px - sx * 3, py - sy * 3);
+    ctx.lineTo(px - sx * 3, py + sy * len);
+  }
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = "#fff";
+  ctx.stroke();
+}
+function scanLine(ctx, { x, y, w, h }, age) {
+  const p = (age - SCAN_FROM) / SCAN_MS;
+  if (p < 0 || p > 1) return;
+  const line = y + h * p;
+  const glow = ctx.createLinearGradient(0, line - 60, 0, line);
+  glow.addColorStop(0, "rgba(214, 200, 255, 0)");
+  glow.addColorStop(1, "rgba(214, 200, 255, 0.45)");
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  ctx.fillStyle = glow;
+  ctx.fillRect(x, line - 60, w, 60);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(x, line - 1, w, 2);
+  ctx.restore();
+}
+function drawScene(view2, video2, manager, t, drawEffect) {
+  const { ctx } = view2;
+  view2.drawMirrored(video2);
+  ctx.fillStyle = "rgba(5, 3, 12, 0.42)";
+  ctx.fillRect(0, 0, view2.width, view2.height);
+  const placed = manager.list.map((win) => ({
+    r: opening(toScreen(view2, win), t - win.born),
+    age: t - win.born
+  }));
+  const drafts = manager.drafts().map((r) => toScreen(view2, r));
+  const all = [...placed.map((p) => p.r), ...drafts];
+  if (!all.length) return;
+  ctx.save();
+  ctx.beginPath();
+  for (const r of all) ctx.rect(r.x, r.y, r.w, r.h);
+  ctx.clip();
+  view2.drawMirrored(video2);
+  drawEffect?.();
+  ctx.restore();
+  for (const { r, age } of placed) {
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ticks(ctx, r);
+    brackets(ctx, r);
+    scanLine(ctx, r, age);
+  }
+  for (const r of drafts) {
+    ctx.save();
+    ctx.setLineDash([7, 6]);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "#fff";
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ctx.restore();
+  }
+}
+function arc(ctx, x, y, radius, progress) {
+  ctx.beginPath();
+  ctx.arc(x, y, radius, -Math.PI / 2, -Math.PI / 2 + progress * 2 * Math.PI);
+  ctx.stroke();
+}
+function drawCursors(view2, manager, cursors2, t) {
+  const { ctx } = view2;
+  ctx.save();
+  for (const c of cursors2) {
+    const { x, y } = toScreen(view2, { x: c.x, y: c.y, w: 0, h: 0 });
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(x, y, c.pinching ? 7 : 11, 0, 2 * Math.PI);
+    if (c.pinching) {
+      ctx.fillStyle = "#d6c8ff";
+      ctx.fill();
+    }
+    ctx.stroke();
+    const hold = manager.holdProgress(c.id, t);
+    ctx.strokeStyle = "#d6c8ff";
+    ctx.lineWidth = 3;
+    if (hold) arc(ctx, x, y, 18, hold);
+    if (c.fist && manager.list.length) {
+      const palm = toScreen(view2, { x: c.palm.x, y: c.palm.y, w: 0, h: 0 });
+      ctx.strokeStyle = "#ffb4b4";
+      ctx.lineWidth = 5;
+      arc(ctx, palm.x, palm.y, 34, c.fist);
+      ctx.fillStyle = "#fff";
+      ctx.font = "600 13px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("CLEAR", palm.x, palm.y - 46);
+    }
+  }
+  ctx.restore();
+}
+
+// x/xray-window-stage2/js/main.js
+window.appStarted = true;
+var video = document.getElementById("cam");
+var info = document.getElementById("info");
+var hint = document.getElementById("hint");
+var canvas = document.getElementById("stage");
+var view = new View(canvas);
+var windows = new WindowManager();
+var gestures = new HandGestures();
+var tracker = new Tracker({
+  onProgress: (text) => status.detail(text),
+  onNotice: (text) => status.notice(text)
+});
+connectMouse(canvas, view, windows);
+var showPoints = true;
+var cursors = [];
+var newFrame = false;
+var frames = 0;
+var busyMs = 0;
+var fps = 0;
+var trackMs = 0;
+var meterStart = performance.now();
+function onCameraFrame() {
+  newFrame = true;
+  video.requestVideoFrameCallback(onCameraFrame);
+}
+function updateInfo() {
+  const onOff = (value) => value ? "on" : "off";
+  info.textContent = [
+    `FPS ${fps.toFixed(0)}   TRACK ${trackMs.toFixed(0)} ms`,
+    `HANDS ${cursors.length}   PINCH ${cursors.length ? cursors.map((c) => c.pinch.toFixed(2)).join(" ") : "--"}`,
+    `WINDOWS ${windows.list.length}`,
+    "",
+    `[F] face ${onOff(tracker.needs.face)}   [S] outline ${onOff(tracker.needs.segment)}`,
+    `[D] points ${onOff(showPoints)}   [R] smoothing ${onOff(tracker.smooth)}`,
+    "[C] clear   [I] hide panel"
+  ].join("\n");
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (video.readyState < 2) return;
+  view.setVideoSize(video.videoWidth, video.videoHeight);
+  windows.unit = 1 / view.scale;
+  windows.bounds = { w: video.videoWidth, h: video.videoHeight };
+  if (newFrame) {
+    newFrame = false;
+    const before = performance.now();
+    tracker.detect(video, now);
+    busyMs += performance.now() - before;
+    frames++;
+    const result = gestures.update(tracker.state.hands, now, video.videoWidth);
+    cursors = result.cursors;
+    for (const a of result.actions) {
+      if (a.type === "down") windows.down(a.id, a.x, a.y, now, GESTURES.drawHoldMs);
+      if (a.type === "move") windows.move(a.id, a.x, a.y);
+      if (a.type === "up") windows.up(a.id, now);
+      if (a.type === "clear") windows.clear();
+    }
+  }
+  windows.tick(now);
+  view.begin();
+  drawScene(view, video, windows, now, showPoints ? () => drawDebug(view, tracker.state, tracker.vision) : null);
+  drawCursors(view, windows, cursors, now);
+  hint.hidden = windows.list.length > 0 || windows.drafts().length > 0;
+  if (now - meterStart >= 500) {
+    fps = frames * 1e3 / (now - meterStart);
+    trackMs = frames ? busyMs / frames : 0;
+    frames = 0;
+    busyMs = 0;
+    meterStart = now;
+    updateInfo();
+  }
+}
+addEventListener("keydown", (event) => {
+  if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+  const key = event.key.toLowerCase();
+  const model = { f: "face", s: "segment" }[key];
+  if (model && tracker.fileset) {
+    tracker.setNeeds({ [model]: !tracker.needs[model] }).catch((error) => status.notice(error.message)).finally(updateInfo);
+  }
+  if (key === "r") tracker.smooth = !tracker.smooth;
+  if (key === "d") showPoints = !showPoints;
+  if (key === "c") windows.clear();
+  if (key === "i") info.hidden = !info.hidden;
+  updateInfo();
+});
+async function boot() {
+  status.loading("Starting the camera…", 'Choose "Allow" if Chrome asks.');
+  await startCamera(video, () => status.error("The camera disconnected", "Reconnect it, then try again."));
+  video.requestVideoFrameCallback(onCameraFrame);
+  status.loading("Loading hand tracking…", "The first load downloads a few files.");
+  await tracker.init();
+  await tracker.setNeeds({ hands: true });
+  status.hide();
+  info.hidden = false;
+  updateInfo();
+  requestAnimationFrame(frame);
+}
+boot().catch((error) => {
+  console.error(error);
+  status.error(error.title ?? "Tracking could not start", error.message);
+});
+</script>
+</body>
+</html>
